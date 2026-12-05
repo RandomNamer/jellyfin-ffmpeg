@@ -1,0 +1,10 @@
+name: 'Build jellyfin-ffmpeg portable macOS arm64 (homelab)'
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build_portable_mac:
+    uses: ./.github/workflows/_meta_mac_portable.yaml
+    with:
+      release: false
