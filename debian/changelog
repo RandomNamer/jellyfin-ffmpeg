@@ -1,3 +1,10 @@
+jellyfin-ffmpeg (6.0.1-7+homelab2) unstable; urgency=medium
+
+  * subtitles: with lazy=1 (auto over 4 GiB) read the subtitle stream while
+    filtering instead of the whole file at init.
+
+ -- RandomNamer <noreply@users.noreply.github.com>  Fri, 04 Dec 2026 17:24:28 -0800
+
 jellyfin-ffmpeg (6.0.1-7+homelab1) unstable; urgency=medium
 
   * subtitles (sub2video): drop a canvas whose libass image is unchanged

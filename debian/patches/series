@@ -75,3 +75,4 @@
 0075-fix-gcc-14-warnings-in-qsv-hwcontext.patch
 0076-vt-low-priority-keyframe-decoding.patch
 0900-subtitles-sub2video-skip-unchanged-canvas.patch
+0901-subtitles-lazy-read-large-files.patch
