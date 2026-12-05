@@ -10,10 +10,14 @@ seeks to the first frame time minus lazy_preroll (15 s) and reads only as
 far as the frames being rendered (+5 s). The main input reads the same
 bytes at the same time, so they come from the page cache. An event that
 started more than lazy_preroll before the first frame is not shown.
+
+In sub2video mode a frame is still passed at least once a second: the
+overlay pulls canvases until it gets one, and each one pulled reads the
+file further, so a long gap between subtitles would read minutes ahead.
 ---
 --- a/libavfilter/vf_subtitles.c
 +++ b/libavfilter/vf_subtitles.c
-@@ -68,6 +68,13 @@
+@@ -68,8 +68,24 @@
      int sub2video;
      int last_image;
      int64_t max_pts, max_ts_ms;
@@ -24,10 +28,21 @@ started more than lazy_preroll before the first frame is not shown.
 +    struct AVCodecContext *lazy_dec;
 +    int lazy_sid, lazy_started, lazy_eof;
 +    int64_t lazy_read_ms;      ///< furthest timestamp read so far, in ms
++    int64_t last_out_pts;      ///< pts of the last frame passed on (lazy mode)
  } AssContext;
  
++/*
++ * In lazy mode, pass a frame at least this often even when sub2video would drop
++ * it: whoever consumes the canvas (overlay) pulls frames until it gets one, and
++ * every frame pulled makes the filter read the file further. Without this, a
++ * long gap between subtitles makes it read minutes of the file ahead.
++ */
++#define LAZY_MAX_GAP_MS 1000
++
  #define OFFSET(x) offsetof(AssContext, x)
-@@ -173,6 +180,11 @@
+ #define FLAGS AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM
+ 
+@@ -173,6 +189,11 @@
  {
      AssContext *ass = ctx->priv;
  
@@ -39,7 +54,7 @@ started more than lazy_preroll before the first frame is not shown.
      if (ass->track)
          ass_free_track(ass->track);
      if (ass->renderer)
-@@ -257,6 +269,10 @@
+@@ -257,6 +278,10 @@
      }
  }
  
@@ -50,7 +65,7 @@ started more than lazy_preroll before the first frame is not shown.
  static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
  {
      AVFilterContext *ctx = inlink->dst;
-@@ -265,9 +281,14 @@
+@@ -265,16 +290,23 @@
      AssContext *ass = ctx->priv;
      int detect_change = 0;
      int64_t time_ms = picref->pts * av_q2d(inlink->time_base) * 1000;
@@ -65,9 +80,28 @@ started more than lazy_preroll before the first frame is not shown.
 +    image = ass_render_frame(ass->renderer, ass->track, time_ms, &detect_change);
 +
      if (ass->sub2video) {
-         if (!image && !ass->last_image && picref->pts <= ass->max_pts && outl->current_pts != AV_NOPTS_VALUE) {
+-        if (!image && !ass->last_image && picref->pts <= ass->max_pts && outl->current_pts != AV_NOPTS_VALUE) {
++        const int keep = ass->lazy_fmt && (ass->last_out_pts == AV_NOPTS_VALUE ||
++            av_rescale_q(picref->pts - ass->last_out_pts, inlink->time_base, av_make_q(1, 1000)) >= LAZY_MAX_GAP_MS);
++        if (!keep && !image && !ass->last_image && picref->pts <= ass->max_pts && outl->current_pts != AV_NOPTS_VALUE) {
              av_log(ctx, AV_LOG_DEBUG, "sub2video skip pts:%"PRId64"\n", picref->pts);
-@@ -371,6 +392,10 @@
+             av_frame_free(&picref);
+             return 0;
+         }
+-        if (image && ass->last_image && !detect_change && picref->pts <= ass->max_pts &&
++        if (!keep && image && ass->last_image && !detect_change && picref->pts <= ass->max_pts &&
+             outl->current_pts != AV_NOPTS_VALUE) {
+             av_frame_free(&picref);
+             return 0;
+@@ -287,6 +319,7 @@
+ 
+     overlay_ass_image(ass, picref, image);
+ 
++    ass->last_out_pts = picref->pts;
+     return ff_filter_frame(outlink, picref);
+ }
+ 
+@@ -371,6 +404,10 @@
  #if FF_ASS_FEATURE_WRAP_UNICODE
      {"wrap_unicode", "break lines according to the Unicode Line Breaking Algorithm", OFFSET(wrap_unicode), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, FLAGS },
  #endif
@@ -78,11 +112,10 @@ started more than lazy_preroll before the first frame is not shown.
      {NULL},
  };
  
-@@ -405,7 +430,81 @@
- }
+@@ -406,6 +443,80 @@
  
  AVFILTER_DEFINE_CLASS(subtitles);
-+
+ 
 +static void process_packet(AVFilterContext *ctx, AVCodecContext *dec_ctx, AVPacket *pkt)
 +{
 +    AssContext *ass = ctx->priv;
@@ -137,7 +170,7 @@ started more than lazy_preroll before the first frame is not shown.
 +                       time_ms - ass->lazy_preroll_ms);
 +        }
 +    }
- 
++
 +    while (!ass->lazy_eof && ass->lazy_read_ms <= time_ms + LAZY_LOOKAHEAD_MS) {
 +        AVStream *st;
 +        int64_t t;
@@ -160,7 +193,7 @@ started more than lazy_preroll before the first frame is not shown.
  static av_cold int init_subtitles(AVFilterContext *ctx)
  {
      int j, ret, sid;
-@@ -570,29 +669,32 @@
+@@ -570,29 +681,33 @@
          ass_process_codec_private(ass->track,
                                    dec_ctx->subtitle_header,
                                    dec_ctx->subtitle_header_size);
@@ -194,6 +227,7 @@ started more than lazy_preroll before the first frame is not shown.
 +        ass->lazy_fmt = fmt;
 +        ass->lazy_dec = dec_ctx;
 +        ass->lazy_sid = sid;
++        ass->last_out_pts = AV_NOPTS_VALUE;
 +        fmt = NULL;
 +        dec_ctx = NULL;
 +        ass->max_ts_ms = ass->lazy_fmt->duration != AV_NOPTS_VALUE ?
