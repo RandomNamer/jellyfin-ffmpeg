@@ -3,6 +3,9 @@
 # Builds the DEB inside the Docker container
 
 set -o errexit
+
+# 2024 dependencies (cpuinfo, …) declare cmake_minimum_required < 3.5, which CMake 4 refuses
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
 set -o xtrace
 
 DEBIAN_ADDR=http://deb.debian.org/debian/
