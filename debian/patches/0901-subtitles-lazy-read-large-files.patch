@@ -1,0 +1,216 @@
+Subject: subtitles: read the subtitle stream while filtering for large files
+
+The subtitles filter reads the whole input at init to collect every event.
+For a large remux with an embedded text track (Jellyfin burning SRT/ASS from
+the MKV itself) that is the whole file, e.g. 10 GB read in 85-92 s on an
+N100 over NFS before the first frame.
+
+With lazy=1 (auto for inputs over 4 GiB) the filter keeps the demuxer open,
+seeks to the first frame time minus lazy_preroll (15 s) and reads only as
+far as the frames being rendered (+5 s). The main input reads the same
+bytes at the same time, so they come from the page cache. An event that
+started more than lazy_preroll before the first frame is not shown.
+---
+--- a/libavfilter/vf_subtitles.c
++++ b/libavfilter/vf_subtitles.c
+@@ -68,6 +68,13 @@
+     int sub2video;
+     int last_image;
+     int64_t max_pts, max_ts_ms;
++    /* lazy reading of the subtitles stream (subtitles filter only) */
++    int lazy;                  ///< option: -1 auto (files over 4 GiB), 0 off, 1 on
++    int64_t lazy_preroll_ms;   ///< option: how far before the first frame to start reading
++    struct AVFormatContext *lazy_fmt;
++    struct AVCodecContext *lazy_dec;
++    int lazy_sid, lazy_started, lazy_eof;
++    int64_t lazy_read_ms;      ///< furthest timestamp read so far, in ms
+ } AssContext;
+ 
+ #define OFFSET(x) offsetof(AssContext, x)
+@@ -173,6 +180,11 @@
+ {
+     AssContext *ass = ctx->priv;
+ 
++#if CONFIG_SUBTITLES_FILTER
++    avcodec_free_context(&ass->lazy_dec);
++    avformat_close_input(&ass->lazy_fmt);
++#endif
++
+     if (ass->track)
+         ass_free_track(ass->track);
+     if (ass->renderer)
+@@ -257,6 +269,10 @@
+     }
+ }
+ 
++#if CONFIG_SUBTITLES_FILTER
++static void lazy_read(AVFilterContext *ctx, int64_t time_ms);
++#endif
++
+ static int filter_frame(AVFilterLink *inlink, AVFrame *picref)
+ {
+     AVFilterContext *ctx = inlink->dst;
+@@ -265,9 +281,14 @@
+     AssContext *ass = ctx->priv;
+     int detect_change = 0;
+     int64_t time_ms = picref->pts * av_q2d(inlink->time_base) * 1000;
+-    ASS_Image *image = ass_render_frame(ass->renderer, ass->track,
+-                                        time_ms, &detect_change);
++    ASS_Image *image;
+ 
++#if CONFIG_SUBTITLES_FILTER
++    if (ass->lazy_fmt)
++        lazy_read(ctx, time_ms);
++#endif
++    image = ass_render_frame(ass->renderer, ass->track, time_ms, &detect_change);
++
+     if (ass->sub2video) {
+         if (!image && !ass->last_image && picref->pts <= ass->max_pts && outl->current_pts != AV_NOPTS_VALUE) {
+             av_log(ctx, AV_LOG_DEBUG, "sub2video skip pts:%"PRId64"\n", picref->pts);
+@@ -371,6 +392,10 @@
+ #if FF_ASS_FEATURE_WRAP_UNICODE
+     {"wrap_unicode", "break lines according to the Unicode Line Breaking Algorithm", OFFSET(wrap_unicode), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, FLAGS },
+ #endif
++    {"lazy",         "read the subtitles while playing instead of at start (-1: files over 4 GiB)",
++                                                     OFFSET(lazy),         AV_OPT_TYPE_BOOL,   { .i64 = -1 }, -1, 1, FLAGS},
++    {"lazy_preroll", "in lazy mode, start reading this many ms before the first frame",
++                                                     OFFSET(lazy_preroll_ms), AV_OPT_TYPE_INT64, { .i64 = 15000 }, 0, INT64_MAX, FLAGS},
+     {NULL},
+ };
+ 
+@@ -405,7 +430,81 @@
+ }
+ 
+ AVFILTER_DEFINE_CLASS(subtitles);
++
++static void process_packet(AVFilterContext *ctx, AVCodecContext *dec_ctx, AVPacket *pkt)
++{
++    AssContext *ass = ctx->priv;
++    AVSubtitle sub = {0};
++    int i, got_subtitle;
++    int ret = avcodec_decode_subtitle2(dec_ctx, &sub, &got_subtitle, pkt);
++
++    if (ret < 0) {
++        av_log(ctx, AV_LOG_WARNING, "Error decoding: %s (ignored)\n",
++               av_err2str(ret));
++    } else if (got_subtitle) {
++        const int64_t start_time = av_rescale_q(sub.pts, AV_TIME_BASE_Q, av_make_q(1, 1000));
++        const int64_t duration   = sub.end_display_time;
++        for (i = 0; i < sub.num_rects; i++) {
++            char *ass_line = sub.rects[i]->ass;
++            if (!ass_line)
++                break;
++            ass_process_chunk(ass->track, ass_line, strlen(ass_line),
++                              start_time, duration);
++        }
++    }
++    avsubtitle_free(&sub);
++}
++
++/* Packets of other streams lag or lead the subtitles by this much at most */
++#define LAZY_LOOKAHEAD_MS 5000
++
++/*
++ * Lazy mode: instead of reading the whole file at init (which for a large
++ * remux means reading tens of GB before the first frame), seek to the first
++ * frame's time minus a preroll, then read only as far as the frames being
++ * rendered. The main input reads the same bytes at about the same time, so
++ * they mostly come from the page cache.
++ */
++static void lazy_read(AVFilterContext *ctx, int64_t time_ms)
++{
++    AssContext *ass = ctx->priv;
++    AVFormatContext *fmt = ass->lazy_fmt;
++    AVPacket pkt;
++
++    if (!ass->lazy_started) {
++        int64_t ts = av_rescale(time_ms - ass->lazy_preroll_ms, AV_TIME_BASE, 1000);
++        ass->lazy_started = 1;
++        ass->lazy_read_ms = INT64_MIN;
++        if (fmt->start_time != AV_NOPTS_VALUE && ts > fmt->start_time) {
++            int ret = avformat_seek_file(fmt, -1, INT64_MIN, ts, ts, 0);
++            if (ret < 0)
++                av_log(ctx, AV_LOG_WARNING, "Seek to %"PRId64" ms failed, reading from the start\n",
++                       time_ms - ass->lazy_preroll_ms);
++            else
++                av_log(ctx, AV_LOG_VERBOSE, "Lazy read from %"PRId64" ms\n",
++                       time_ms - ass->lazy_preroll_ms);
++        }
++    }
+ 
++    while (!ass->lazy_eof && ass->lazy_read_ms <= time_ms + LAZY_LOOKAHEAD_MS) {
++        AVStream *st;
++        int64_t t;
++
++        if (av_read_frame(fmt, &pkt) < 0) {
++            ass->lazy_eof = 1;
++            break;
++        }
++        st = fmt->streams[pkt.stream_index];
++        t = pkt.dts != AV_NOPTS_VALUE ? pkt.dts : pkt.pts;
++        if (t != AV_NOPTS_VALUE)
++            ass->lazy_read_ms = FFMAX(ass->lazy_read_ms,
++                                      av_rescale_q(t, st->time_base, av_make_q(1, 1000)));
++        if (pkt.stream_index == ass->lazy_sid)
++            process_packet(ctx, ass->lazy_dec, &pkt);
++        av_packet_unref(&pkt);
++    }
++}
++
+ static av_cold int init_subtitles(AVFilterContext *ctx)
+ {
+     int j, ret, sid;
+@@ -570,29 +669,32 @@
+         ass_process_codec_private(ass->track,
+                                   dec_ctx->subtitle_header,
+                                   dec_ctx->subtitle_header_size);
+-    while (av_read_frame(fmt, &pkt) >= 0) {
+-        int i, got_subtitle;
+-        AVSubtitle sub = {0};
+ 
+-        if (pkt.stream_index == sid) {
+-            ret = avcodec_decode_subtitle2(dec_ctx, &sub, &got_subtitle, &pkt);
+-            if (ret < 0) {
+-                av_log(ctx, AV_LOG_WARNING, "Error decoding: %s (ignored)\n",
+-                       av_err2str(ret));
+-            } else if (got_subtitle) {
+-                const int64_t start_time = av_rescale_q(sub.pts, AV_TIME_BASE_Q, av_make_q(1, 1000));
+-                const int64_t duration   = sub.end_display_time;
+-                for (i = 0; i < sub.num_rects; i++) {
+-                    char *ass_line = sub.rects[i]->ass;
+-                    if (!ass_line)
+-                        break;
+-                    ass_process_chunk(ass->track, ass_line, strlen(ass_line),
+-                                      start_time, duration);
+-                }
+-            }
+-        }
++    if (ass->lazy < 0) {
++        int64_t size = fmt->pb ? avio_size(fmt->pb) : -1;
++        ass->lazy = size > (INT64_C(4) << 30);
++    }
++    if (ass->lazy) {
++        /* Read while filtering; the events' end isn't known yet, so take the file's */
++        ass->lazy_fmt = fmt;
++        ass->lazy_dec = dec_ctx;
++        ass->lazy_sid = sid;
++        fmt = NULL;
++        dec_ctx = NULL;
++        ass->max_ts_ms = ass->lazy_fmt->duration != AV_NOPTS_VALUE ?
++            av_rescale(ass->lazy_fmt->duration +
++                       (ass->lazy_fmt->start_time != AV_NOPTS_VALUE ? ass->lazy_fmt->start_time : 0),
++                       1000, AV_TIME_BASE) : INT64_C(1) << 40;
++        av_log(ctx, AV_LOG_INFO, "Reading subtitle stream %d while filtering\n", sid);
++        ret = 0;
++        goto end;
++    }
++
++    ret = 0;
++    while (av_read_frame(fmt, &pkt) >= 0) {
++        if (pkt.stream_index == sid)
++            process_packet(ctx, dec_ctx, &pkt);
+         av_packet_unref(&pkt);
+-        avsubtitle_free(&sub);
+     }
+ 
+     get_max_timestamp(ctx);
