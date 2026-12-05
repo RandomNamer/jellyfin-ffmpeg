@@ -1,0 +1,16 @@
+Index: FFmpeg/libavfilter/vf_subtitles.c
+===================================================================
+--- FFmpeg.orig/libavfilter/vf_subtitles.c
++++ FFmpeg/libavfilter/vf_subtitles.c
+@@ -238,6 +238,11 @@
+             av_frame_free(&picref);
+             return 0;
+         }
++        if (image && ass->last_image && !detect_change && picref->pts <= ass->max_pts &&
++            outlink->current_pts != AV_NOPTS_VALUE) {
++            av_frame_free(&picref);
++            return 0;
++        }
+         ass->last_image = image != NULL;
+     }
+ 

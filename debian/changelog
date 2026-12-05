@@ -1,3 +1,10 @@
+jellyfin-ffmpeg (6.0.1-7+homelab1) unstable; urgency=medium
+
+  * subtitles (sub2video): drop a canvas whose libass image is unchanged
+    since the last one sent; overlay keeps the last canvas, output identical.
+
+ -- RandomNamer <noreply@users.noreply.github.com>  Fri, 04 Dec 2026 16:51:31 -0800
+
 jellyfin-ffmpeg (6.0.1-7) unstable; urgency=medium
 
   * Add DOVI descriptor support in mpegtsenc
